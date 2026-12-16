@@ -37,6 +37,8 @@ from apps.api.app.core.db import (
 from apps.api.app.workers.orchestrator import run_orchestrator, get_orchestrator_logs
 from apps.api.app.core.config import settings
 from apps.api.app.api.vision_v1 import (
+    GEMINI_VISION_MODEL,
+    OLLAMA_VISION_MODEL,
     handle_evidence_upload,
     handle_vision_analyze,
     handle_citizen_report,
@@ -103,14 +105,16 @@ class EarthMindAPIHandler(BaseHTTPRequestHandler):
         # 2b. Vision Models & Health Probe (GET /api/v1/vision/models)
         if path in ('/api/v1/vision/models', '/v1/vision/models'):
             models_info = {
-                "active_engine": "Gemini-2.0-Flash" if (settings.VISION_MODE == "gemini" and settings.GEMINI_API_KEY) else "PIL-LocalCV",
-                "pil_available": True,
-                "gemini_available": bool(settings.GEMINI_API_KEY),
+                "configured_engine": (
+                    OLLAMA_VISION_MODEL if settings.VISION_MODE == "ollama"
+                    else GEMINI_VISION_MODEL if settings.VISION_MODE == "gemini" and settings.GEMINI_API_KEY
+                    else None
+                ),
                 "supported_tasks": [
-                    "road_damage", "flood", "garbage", "illegal_dumping", "tree_damage",
+                    "auto", "road_damage", "flood", "garbage", "illegal_dumping", "tree_damage",
                     "crop_disease", "water_leakage", "electric_pole_damage", "fire", "building_damage"
                 ],
-                "deployment_notice": "PIL-LocalCV operates as the genuine zero-dependency algorithmic CV engine. GPU TensorRT/YOLOv8 models require dedicated CUDA runtime."
+                "deployment_notice": "Model configuration only. A successful photo analysis verifies connectivity."
             }
             self.send_json_response(200, {"success": True, "data": models_info})
             return
@@ -180,7 +184,7 @@ class EarthMindAPIHandler(BaseHTTPRequestHandler):
             self.send_json_response(status, result)
             return
 
-        # POST /api/v1/vision/analyze or /v1/vision/analyze — Real AI vision analysis via Gemini or PIL
+        # POST /api/v1/vision/analyze or /v1/vision/analyze — Photo analysis via Gemini
         if path in ('/api/v1/vision/analyze', '/v1/vision/analyze'):
             content_length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_length).decode('utf-8')

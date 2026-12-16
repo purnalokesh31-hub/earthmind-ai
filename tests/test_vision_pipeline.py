@@ -1,5 +1,5 @@
 # test_vision_pipeline.py - Verification suite for EarthMind AI Computer Vision Pipeline
-# Tests genuine PIL heuristic inference, all 10 detection tasks, corrupt input handling,
+# Tests model request handling, all 10 detection tasks, corrupt input handling,
 # coordinate normalization, confidence thresholds, and simulation demarcation.
 
 import os
@@ -8,7 +8,9 @@ import io
 import json
 import base64
 import unittest
+from unittest.mock import patch
 from PIL import Image
+from apps.api.app.api import vision_v1
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -23,8 +25,7 @@ from apps.api.app.api.vision_v1 import (
 class TestVisionPipeline(unittest.TestCase):
     """
     Test suite for EarthMind AI Computer Vision Pipeline.
-    Verifies genuine PIL heuristic inference, task coverage, error resilience,
-    and schema compliance without relying on external cloud APIs or unverified models.
+    Verifies the model contract using stubbed provider responses.
     """
 
     @classmethod
@@ -111,8 +112,8 @@ class TestVisionPipeline(unittest.TestCase):
         self.assertEqual(TASK_ALIASES["waste"], "garbage")
         self.assertEqual(TASK_ALIASES["building"], "building_damage")
 
-    def test_03_genuine_pil_inference_all_10_tasks(self):
-        """Run genuine PIL heuristic inference across all 10 hazard tasks with real image bytes."""
+    def test_03_model_contract_all_10_tasks(self):
+        """Check request and response plumbing for each task without scoring accuracy."""
         expected_departments = {
             "road_damage": "Public Works Department",
             "flood": "Disaster Emergency Grid",
@@ -133,13 +134,25 @@ class TestVisionPipeline(unittest.TestCase):
                 "modelTask": task,
                 "imageBase64": f"data:image/jpeg;base64,{b64_data}",
             }
-            res = handle_vision_analyze(payload)
+            model_result = {
+                "detected": True, "riskScore": 70, "damageSeverity": "high",
+                "confidenceScore": 85, "suggestedDepartment": expected_departments[task],
+                "detectedObjects": [task],
+                "boundingBoxes": [{"label": task, "confidence": 85, "x": 10, "y": 20, "width": 30, "height": 40}],
+            }
+            response = {"candidates": [{"content": {"parts": [{"text": json.dumps(model_result)}]}}]}
+            with patch.object(vision_v1.settings, 'VISION_MODE', 'gemini'), \
+                 patch.object(vision_v1.settings, 'GEMINI_API_KEY', 'test-key'), \
+                 patch.object(vision_v1, 'urlopen', return_value=io.BytesIO(json.dumps(response).encode())) as request:
+                res = handle_vision_analyze(payload)
+                sent = json.loads(request.call_args.args[0].data)
+                self.assertEqual(sent['contents'][0]['parts'][1]['inlineData']['data'], b64_data)
 
             self.assertTrue(res.get("success"), f"Failed inference for task {task}: {res.get('error')}")
             d = res["data"]
 
             # Verify schema compliance
-            self.assertEqual(d["analysisEngine"], "PIL-LocalCV")
+            self.assertEqual(d["analysisEngine"], vision_v1.GEMINI_VISION_MODEL)
             self.assertFalse(d["isSimulated"], "Genuine image inference must not be marked simulated")
             self.assertIn("detected", d)
             self.assertIn("riskScore", d)
@@ -177,6 +190,25 @@ class TestVisionPipeline(unittest.TestCase):
         self.assertFalse(res.get("success"), "Corrupt image must not produce successful inference")
         self.assertEqual(res.get("code"), "CORRUPT_IMAGE")
         self.assertIn("corrupt", res.get("error", "").lower())
+
+    def test_local_model_receives_photo_and_returns_findings(self):
+        photo = base64.b64encode(self.test_images['road_damage']).decode('ascii')
+        findings = {
+            "detected": True, "riskScore": 68, "damageSeverity": "high",
+            "detectedObjects": ["pothole"],
+            "boundingBoxes": [{"label": "pothole", "confidence": 85, "x": 10, "y": 20, "width": 30, "height": 40}],
+        }
+        body = io.BytesIO(json.dumps({"message": {"content": json.dumps(findings)}}).encode())
+        with patch.object(vision_v1.settings, 'VISION_MODE', 'ollama'), \
+             patch.object(vision_v1, 'urlopen', return_value=body) as request:
+            result = handle_vision_analyze({"imageBase64": photo, "modelTask": "auto"})
+        sent = request.call_args.args[0]
+        self.assertEqual(sent.full_url, 'http://127.0.0.1:11434/api/chat')
+        self.assertEqual(json.loads(sent.data)['messages'][0]['images'], [photo])
+        self.assertTrue(result['success'])
+        self.assertEqual(result['data']['analysisEngine'], vision_v1.OLLAMA_VISION_MODEL)
+        self.assertEqual(result['data']['boundingBoxes'][0]['label'], 'pothole')
+        self.assertEqual(result['data']['riskAssessment']['riskScore'], 68)
 
     def test_05_empty_image_rejection(self):
         """Verify 0-byte image payload is rejected."""
@@ -235,10 +267,13 @@ class TestVisionPipeline(unittest.TestCase):
 
         # Now analyze that uploaded evidence
         evidence_id = res["data"]["evidenceId"]
-        analyze_res = handle_vision_analyze({"evidenceId": evidence_id, "modelTask": "road_damage"})
-        self.assertTrue(analyze_res.get("success"))
-        self.assertEqual(analyze_res["data"]["analysisEngine"], "PIL-LocalCV")
-        self.assertFalse(analyze_res["data"]["isSimulated"])
+        with patch.object(vision_v1.settings, 'VISION_MODE', 'gemini'), \
+             patch.object(vision_v1.settings, 'GEMINI_API_KEY', 'test-key'), \
+             patch.object(vision_v1, 'urlopen', side_effect=OSError('offline')):
+            analyze_res = handle_vision_analyze({"evidenceId": evidence_id, "modelTask": "road_damage"})
+        self.assertFalse(analyze_res.get("success"))
+        self.assertEqual(analyze_res["code"], "INFERENCE_FAILED")
+        self.assertNotIn("data", analyze_res)
 
     def test_09_evidence_upload_corrupt_file_rejected(self):
         """Verify upload of corrupt non-image bytes is rejected at intake."""

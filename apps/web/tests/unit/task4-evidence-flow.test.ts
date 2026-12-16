@@ -4,6 +4,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
+import sharp from 'sharp';
 import { POST as uploadEvidenceRoute } from '@/app/api/v1/evidence/upload/route';
 import { POST as analyzeVisionRoute } from '@/app/api/v1/vision/analyze/route';
 import { IEvidenceRepository } from '@/lib/server/repositories/evidence.repository';
@@ -16,6 +17,11 @@ describe('TASK 4 — Real Evidence & Vision Flow Suite', () => {
   const jwtService = new JwtService();
   let evidenceRepo: IEvidenceRepository;
   let storageProvider: IStorageProvider;
+  let photoBytes: Buffer;
+
+  beforeEach(async () => {
+    photoBytes = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#333333' } }).png().toBuffer();
+  });
 
   beforeEach(() => {
     evidenceRepo = container.resolve<IEvidenceRepository>(TOKENS.EvidenceRepository);
@@ -35,6 +41,16 @@ describe('TASK 4 — Real Evidence & Vision Flow Suite', () => {
   }
 
   describe('1. Evidence Upload Authentication & Validation', () => {
+    it('rejects text submitted as a JPEG', async () => {
+      const body = new FormData();
+      body.append('file', new File(['invalid image'], 'photo.jpg', { type: 'image/jpeg' }));
+      const response = await uploadEvidenceRoute(new NextRequest('http://localhost:3000/api/v1/evidence/upload', {
+        method: 'POST', headers: await createAuthHeaders(), body,
+      }));
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.message).toContain('unreadable');
+    });
+
     it('rejects unauthenticated upload requests with HTTP 401', async () => {
       const formData = new FormData();
       formData.append('file', new File(['dummy content'], 'photo.jpg', { type: 'image/jpeg' }));
@@ -81,7 +97,7 @@ describe('TASK 4 — Real Evidence & Vision Flow Suite', () => {
     it('successfully uploads valid image file, persists in storage, and associates with user', async () => {
       const headers = await createAuthHeaders('usr-uploader-42', 'FIELD_OFFICER');
       const formData = new FormData();
-      formData.append('file', new File(['real image bytes'], 'road_crack.png', { type: 'image/png' }));
+      formData.append('file', new File([Uint8Array.from(photoBytes)], 'road_crack.png', { type: 'image/png' }));
       formData.append('incidentId', 'inc-road-99');
 
       const req = new NextRequest('http://localhost:3000/api/v1/evidence/upload', {
@@ -207,15 +223,15 @@ describe('TASK 4 — Real Evidence & Vision Flow Suite', () => {
 
     it('executes real vision AI pipeline on valid image and updates evidence status to ANALYZED', async () => {
       const uploaded = await storageProvider.uploadFile({
-        fileName: 'real_pothole.jpg',
-        content: Buffer.from('real route image bytes'),
-        mimeType: 'image/jpeg',
+        fileName: 'sample.png',
+        content: photoBytes,
+        mimeType: 'image/png',
         folder: 'evidence',
       });
       const imgEvidence = await evidenceRepo.create({
-        fileName: 'real_pothole.jpg',
+        fileName: 'sample.png',
         fileType: 'IMAGE',
-        mimeType: 'image/jpeg',
+        mimeType: 'image/png',
         sizeBytes: uploaded.sizeBytes,
         storageUrl: uploaded.url,
         status: 'PENDING',
@@ -245,7 +261,7 @@ describe('TASK 4 — Real Evidence & Vision Flow Suite', () => {
       expect(inferenceSpy).toHaveBeenCalled();
       const imageBufferArg = inferenceSpy.mock.calls.at(-1)?.[1] as Buffer;
       expect(imageBufferArg.byteLength).toBeGreaterThan(0);
-      expect(imageBufferArg.toString()).toBe('real route image bytes');
+      expect(imageBufferArg).toEqual(photoBytes);
       inferenceSpy.mockRestore();
 
       const updated = await evidenceRepo.findById(imgEvidence.id);

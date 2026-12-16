@@ -3,6 +3,7 @@
 // POST /api/v1/vision/analyze  — Authenticated Computer Vision Inference Engine
 // ──────────────────────────────────────────────────────────────
 export const dynamic = 'force-dynamic';
+import { validateEvidenceImage } from '../../../../../lib/server/validation/evidence-image';
 
 import { NextRequest } from 'next/server';
 import { handleRequest } from '../../../../../lib/server/errors/error-handler';
@@ -133,6 +134,8 @@ export async function POST(req: Request): Promise<Response> {
       throw new BadRequestError(`Evidence '${evidenceId}' image file is empty and cannot be analyzed.`);
     }
 
+    await validateEvidenceImage(imageBuffer, evidence.mimeType);
+
     // ── Step 8: Run Vision AI Inference ────────────────────────
     try {
       const inferenceResult = await aiInferenceService.runInference(
@@ -152,7 +155,7 @@ export async function POST(req: Request): Promise<Response> {
           successResponse({
             evidenceId,
             taskLabel: taskName,
-            modelVersion: aiConfig.defaultModelVersion,
+            modelVersion: inferenceResult.modelId,
             inferenceId: inferenceResult.inferenceId,
             inferenceMode: inferenceResult.inferenceMode,
             sourceFingerprint: inferenceResult.sourceFingerprint,

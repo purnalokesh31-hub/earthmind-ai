@@ -712,11 +712,11 @@ export function CityLiveIntelligenceWorkspace({
                       {ef.status === 'analyzed' && (
                         <span className="flex items-center gap-1 text-xs text-emerald-400">
                           <ShieldCheck className="w-3 h-3" />
-                          Detected
+                          {ef.analysis?.detectedObjectsCount ? 'Issues detected' : 'No visible issue detected'}
                         </span>
                       )}
                       {ef.status === 'error' && (
-                        <span className="text-xs text-red-400">{ef.errorMessage || 'Failed'}</span>
+                        <span className="text-xs text-red-400">{ef.evidenceId ? 'Uploaded. ' : ''}{ef.errorMessage || 'Failed'}</span>
                       )}
                       <button
                         onClick={(e) => { e.stopPropagation(); removeEvidenceFile(ef.id); }}
@@ -746,7 +746,7 @@ export function CityLiveIntelligenceWorkspace({
                           <span className="text-gray-600">·</span>
                           <span>{ef.analysis.recommendedDepartment}</span>
                           <span className="text-gray-600">·</span>
-                          <span>{ef.analysis.inferenceMode === 'EXTERNAL_AI' ? 'External AI' : 'Local prototype ML'}</span>
+                          <span>{ef.analysis.inferenceMode === 'EXTERNAL_AI' ? 'AI estimate' : 'Simulated result'}</span>
                           <span className="text-gray-600">·</span>
                           <span className="font-mono">Image ID {ef.analysis.sourceFingerprint}</span>
                         </div>

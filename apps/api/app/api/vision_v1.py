@@ -21,24 +21,12 @@ import hashlib
 import datetime
 import base64
 import io
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..')))
 
 from apps.api.app.core.config import settings
-
-try:
-    from google import genai as genai_client
-    from google.genai import types as genai_types
-    _GEMINI_AVAILABLE = True
-    _GEMINI_SDK = "genai"
-except ImportError:
-    try:
-        import google.generativeai as genai  # fallback to legacy SDK
-        _GEMINI_AVAILABLE = True
-        _GEMINI_SDK = "generativeai"
-    except ImportError:
-        _GEMINI_AVAILABLE = False
-        _GEMINI_SDK = "none"
 
 try:
     from PIL import Image, ImageStat
@@ -50,6 +38,9 @@ EVIDENCE_DIR = settings.EVIDENCE_DIR
 os.makedirs(EVIDENCE_DIR, exist_ok=True)
 
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024  # 25 MB
+GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite")
+OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "qwen2.5vl:3b")
+OLLAMA_VISION_ENDPOINT = "http://127.0.0.1:11434/api/chat"
 
 _evidence_registry = {}
 
@@ -186,11 +177,12 @@ def handle_vision_analyze(payload):
     evidence = _evidence_registry.get(evidence_id)
     file_path = None
     file_name = "unknown.jpg"
+    img_bytes = None
 
-    if evidence:
+    if evidence and not payload.get("imageBase64"):
         file_path = evidence.get("filePath")
         file_name = evidence.get("fileName", "unknown.jpg")
-    elif evidence_id and os.path.exists(EVIDENCE_DIR):
+    elif evidence_id and not payload.get("imageBase64") and os.path.exists(EVIDENCE_DIR):
         for fname in os.listdir(EVIDENCE_DIR):
             if fname.startswith(evidence_id):
                 file_path = os.path.join(EVIDENCE_DIR, fname)
@@ -211,30 +203,26 @@ def handle_vision_analyze(payload):
             raw_b64 = payload["imageBase64"]
             if "," in raw_b64:
                 raw_b64 = raw_b64.split(",", 1)[1]
-            img_bytes = base64.b64decode(raw_b64)
+            img_bytes = base64.b64decode(raw_b64, validate=True)
             if len(img_bytes) == 0:
                 return {"success": False, "error": "Base64 payload decoded to 0 bytes", "code": "EMPTY_IMAGE"}
             if len(img_bytes) > MAX_UPLOAD_SIZE:
                 return {"success": False, "error": "Base64 image payload exceeds 25MB limit", "code": "FILE_TOO_LARGE"}
 
-            safe_fname = f"{evidence_id or 'anon'}_{uuid.uuid4().hex[:6]}.jpg"
-            file_path = os.path.join(EVIDENCE_DIR, safe_fname)
-            with open(file_path, "wb") as f:
-                f.write(img_bytes)
-            file_name = safe_fname
         except Exception as e:
             return {"success": False, "error": f"Failed to decode base64 image: {str(e)}", "code": "CORRUPT_IMAGE"}
 
     # If a real file was specified, verify that it is actually a readable image
     if file_path and os.path.exists(file_path):
+        with open(file_path, 'rb') as f:
+            img_bytes = f.read(MAX_UPLOAD_SIZE + 1)
+    if img_bytes is not None:
+        if not img_bytes or len(img_bytes) > MAX_UPLOAD_SIZE:
+            return {"success": False, "error": "Invalid image size.", "code": "CORRUPT_IMAGE"}
         if _PIL_AVAILABLE:
             try:
-                with open(file_path, 'rb') as f:
-                    raw_data = f.read()
-                if len(raw_data) == 0:
-                    return {"success": False, "error": "Evidence image file is empty (0 bytes).", "code": "EMPTY_IMAGE"}
-                test_img = Image.open(io.BytesIO(raw_data))
-                test_img.verify()
+                with Image.open(io.BytesIO(img_bytes)) as image:
+                    image.verify()
             except Exception as e:
                 # Under requirements, corrupt/invalid images produce explicit errors and DO NOT create fake incident records
                 return {
@@ -246,24 +234,11 @@ def handle_vision_analyze(payload):
     mode = settings.VISION_MODE
 
     try:
-        if mode == "gemini" and _GEMINI_AVAILABLE and settings.GEMINI_API_KEY and file_path and os.path.exists(file_path):
-            try:
-                result = _analyze_with_gemini(file_path, file_name, model_task)
-                result["isSimulated"] = False
-                result["analysisEngine"] = "Gemini-2.0-Flash"
-            except Exception as gemini_err:
-                print(f"[VisionV1] Gemini analysis error: {gemini_err}, falling back to PIL-LocalCV")
-                if _PIL_AVAILABLE:
-                    result = _analyze_with_pil(file_path, file_name, model_task)
-                    result["isSimulated"] = False
-                    result["analysisEngine"] = "PIL-LocalCV"
-                else:
-                    raise gemini_err
-        elif _PIL_AVAILABLE and file_path and os.path.exists(file_path):
-            result = _analyze_with_pil(file_path, file_name, model_task)
-            result["isSimulated"] = False
-            result["analysisEngine"] = "PIL-LocalCV"
-        elif not file_path:
+        if mode == "ollama" and img_bytes is not None:
+            result = _analyze_image(img_bytes, file_name, model_task, local=True)
+        elif mode == "gemini" and settings.GEMINI_API_KEY and img_bytes is not None:
+            result = _analyze_image(img_bytes, file_name, model_task)
+        elif img_bytes is None and not evidence_id:
             # Explicit studio simulation mode without an uploaded file
             result = _analyze_mock(file_name, model_task)
             result["isSimulated"] = True
@@ -275,10 +250,10 @@ def handle_vision_analyze(payload):
                 "code": "ENGINE_UNAVAILABLE"
             }
     except Exception as e:
-        print(f"[VisionV1] Analysis execution error: {e}")
+        print(f"[VisionV1] Analysis execution error: {type(e).__name__}")
         return {
             "success": False,
-            "error": f"Inference engine failure: {str(e)}",
+            "error": "The vision model could not complete analysis.",
             "code": "INFERENCE_FAILED"
         }
 
@@ -290,7 +265,7 @@ def handle_vision_analyze(payload):
     cost_str = str(result.get("estimatedDamageCost", "Rs 50,000"))
     import re
     digits = re.sub(r'[^\d]', '', cost_str)
-    cost_num = int(digits) if digits else 50000
+    cost_num = int(digits) if digits else 0
 
     result["evidenceId"] = evidence_id
     result["riskAssessment"] = {
@@ -304,17 +279,15 @@ def handle_vision_analyze(payload):
     return {"success": True, "data": result}
 
 
-def _analyze_with_gemini(file_path, file_name, model_task):
-    """Calls Gemini Vision API using google.genai or google.generativeai SDK."""
-    with open(file_path, 'rb') as f:
-        image_bytes = f.read()
-
-    mime = "image/jpeg"
-    lower = file_name.lower()
-    if lower.endswith('.png'):
-        mime = "image/png"
-    elif lower.endswith('.webp'):
-        mime = "image/webp"
+def _analyze_image(image_bytes, file_name, model_task, *, local=False):
+    """Run the selected vision provider and normalize its findings."""
+    if not _PIL_AVAILABLE:
+        raise RuntimeError("Image decoding requires Pillow")
+    with Image.open(io.BytesIO(image_bytes)) as image:
+        mime = Image.MIME.get(image.format)
+        image.verify()
+    if not mime:
+        raise ValueError("Unsupported image format")
 
     task_descriptions = {
         "road_damage":          "road damage, potholes, cracks, asphalt failure, subsidence",
@@ -328,7 +301,7 @@ def _analyze_with_gemini(file_path, file_name, model_task):
         "crop_disease":         "crop disease, leaf blight, pest damage, chlorosis, necrosis",
         "electric_pole_damage": "damaged electric pole, tilted pole, broken wires, transformer damage",
     }
-    task_label = task_descriptions.get(model_task, "environmental or infrastructure hazards")
+    task_label = task_descriptions.get(model_task, "; ".join(task_descriptions.values()))
 
     prompt = (
         "You are an expert AI vision analyst for an environmental and infrastructure monitoring platform.\n\n"
@@ -342,48 +315,86 @@ def _analyze_with_gemini(file_path, file_name, model_task):
         '"aiVisionSummary": "2-3 sentence professional analysis summary", '
         '"analysisEngine": "Gemini-2.0-Flash"}\n\n'
         "Rules:\n"
-        "- riskScore and confidenceScore must be integers 0-100\n"
+        "- riskScore and confidenceScore must be integers 0-100 and are separate estimates.\n"
+        "- Score visible consequences: 1-34 minor localized issue, 35-59 moderate disruption, "
+        "60-79 substantial visible harm or obstruction, 80-100 immediate visible danger. "
+        "Do not infer traffic, voltage, contamination, or structural stability from appearance alone.\n"
         "- damageSeverity must be exactly one of: low, medium, high, critical\n"
-        "- If no damage is visible, set detected: false, riskScore: 5, damageSeverity: low\n"
+        "- Report only visible evidence. If no issue is visible, set detected: false, riskScore: 0, damageSeverity: low, and return empty detections.\n"
+        "- Affected area in square meters and repair cost require scale and site data. Return 0 and N/A for these fields.\n"
         "- Respond ONLY with the JSON object, no markdown, no extra text"
     )
 
-    raw_text = ""
-
-    if _GEMINI_SDK == "genai":
-        client = genai_client.Client(api_key=settings.GEMINI_API_KEY)
-        image_part = genai_types.Part.from_bytes(data=image_bytes, mime_type=mime)
-        response = client.models.generate_content(
-            model="gemini-2.0-flash",
-            contents=[prompt, image_part]
-        )
-        raw_text = response.text.strip()
+    if local:
+        model_name = OLLAMA_VISION_MODEL
+        raw_text = _request_ollama(model_name, prompt, image_bytes)
     else:
-        genai.configure(api_key=settings.GEMINI_API_KEY)
-        model_obj = genai.GenerativeModel("gemini-1.5-flash")
-        image_part = {"mime_type": mime, "data": base64.b64encode(image_bytes).decode('utf-8')}
-        response = model_obj.generate_content([prompt, image_part])
-        raw_text = response.text.strip()
+        model_name = GEMINI_VISION_MODEL
+        raw_text = _request_gemini(model_name, prompt, image_bytes, mime)
 
+    return _parse_model_findings(raw_text, file_name, model_task, model_name)
+
+
+def _request_ollama(model_name, prompt, image_bytes):
+    request = Request(
+        OLLAMA_VISION_ENDPOINT,
+        data=json.dumps({
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(image_bytes).decode("ascii")]}],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0},
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=90) as response:
+        return json.load(response)["message"]["content"]
+
+
+def _request_gemini(model_name, prompt, image_bytes, mime):
+    model = quote(model_name, safe="")
+    request = Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=json.dumps({
+            "contents": [{"parts": [
+                {"text": prompt},
+                {"inlineData": {"mimeType": mime, "data": base64.b64encode(image_bytes).decode("ascii")}},
+            ]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": settings.GEMINI_API_KEY},
+        method="POST",
+    )
+    with urlopen(request, timeout=25) as response:
+        result = json.load(response)
+    return "".join(
+        part.get("text", "") for part in result["candidates"][0]["content"]["parts"]
+        if not part.get("thought")
+    ).strip()
+
+
+def _parse_model_findings(raw_text, file_name, model_task, model_name):
+    raw_text = raw_text.strip()
     if raw_text.startswith("```"):
         lines = raw_text.split('\n')
         lines = [l for l in lines if not l.startswith('```')]
         raw_text = '\n'.join(lines).strip()
 
     parsed = json.loads(raw_text)
+    if type(parsed.get("detected")) is not bool or type(parsed.get("riskScore")) is not int or not 0 <= parsed["riskScore"] <= 100:
+        raise ValueError("Invalid vision response")
 
     # Normalize bounding boxes
-    raw_boxes = parsed.get("boundingBoxes", [])
+    raw_boxes = parsed["boundingBoxes"] if parsed["detected"] else []
+    if parsed["detected"] and (not isinstance(raw_boxes, list) or not raw_boxes):
+        raise ValueError("A finding requires at least one bounding box")
     normalized_boxes = []
     for idx, b in enumerate(raw_boxes):
         normalized_boxes.append(_create_bounding_box(
             b.get("id", f"bb-{idx+1}"),
-            b.get("label", "Detected Hazard"),
-            b.get("confidence", 85.0),
-            int(b.get("x", 20)),
-            int(b.get("y", 20)),
-            int(b.get("width", 40)),
-            int(b.get("height", 35))
+            b["label"], b["confidence"],
+            int(b["x"]), int(b["y"]), int(b["width"]), int(b["height"])
         ))
 
     return {
@@ -391,15 +402,15 @@ def _analyze_with_gemini(file_path, file_name, model_task):
         "detected": parsed.get("detected", True),
         "damageType": parsed.get("damageType", "Structural Anomaly"),
         "damageSeverity": parsed.get("damageSeverity", "medium"),
-        "riskScore": int(parsed.get("riskScore", 50)),
+        "riskScore": parsed["riskScore"] if parsed["detected"] else 0,
         "confidenceScore": int(parsed.get("confidenceScore", 80)),
-        "detectedObjects": parsed.get("detectedObjects", []),
+        "detectedObjects": parsed.get("detectedObjects", []) if parsed["detected"] else [],
         "boundingBoxes": normalized_boxes,
-        "affectedAreaSqMeters": parsed.get("affectedAreaSqMeters", 0),
-        "estimatedDamageCost": parsed.get("estimatedDamageCost", "N/A"),
+        "affectedAreaSqMeters": 0,
+        "estimatedDamageCost": "N/A",
         "suggestedDepartment": parsed.get("suggestedDepartment", "Municipal Administration"),
         "aiVisionSummary": parsed.get("aiVisionSummary", ""),
-        "analysisEngine": "Gemini-2.0-Flash",
+        "analysisEngine": model_name,
         "isSimulated": False,
         "modelTask": model_task,
         "inferenceTimeMs": 0,

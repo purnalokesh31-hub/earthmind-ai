@@ -13,6 +13,7 @@ import { IStorageProvider } from '../../../../../lib/server/storage/storage.inte
 import { IEvidenceRepository } from '../../../../../lib/server/repositories/evidence.repository';
 import { BadRequestError } from '../../../../../lib/server/errors';
 import { logger } from '../../../../../lib/server/logger';
+import { validateEvidenceImage } from '../../../../../lib/server/validation/evidence-image';
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -85,6 +86,7 @@ export async function POST(req: Request): Promise<Response> {
     // 4. Persist to Storage Provider
     const fileArrayBuffer = await file.arrayBuffer();
     const fileBuffer = Buffer.from(fileArrayBuffer);
+    if (mappedFileType === 'IMAGE') await validateEvidenceImage(fileBuffer, mimeType);
 
     const storageProvider = container.resolve<IStorageProvider>(TOKENS.StorageProvider);
     const uploadResult = await storageProvider.uploadFile({

@@ -25,8 +25,8 @@ class Settings:
     # Google Gemini Vision API
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     
-    # Vision mode: "gemini" | "pil" | "mock"
-    VISION_MODE: str = os.getenv("VISION_MODE", "gemini" if os.getenv("GEMINI_API_KEY") else "pil")
+    # Vision mode: "gemini" | "ollama" | "mock"
+    VISION_MODE: str = os.getenv("VISION_MODE", "gemini" if os.getenv("GEMINI_API_KEY") else "ollama")
     
     # Evidence storage directory
     EVIDENCE_DIR: str = os.getenv("EVIDENCE_DIR", "./uploads/evidence")

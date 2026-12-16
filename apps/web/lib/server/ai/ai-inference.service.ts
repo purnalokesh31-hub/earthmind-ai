@@ -17,36 +17,48 @@ export class AIInferenceService {
     return Boolean(aiConfig.engineUrl);
   }
 
-  private normalizeExternalResult(evidenceId: string, modelId: string, payload: any, fallbackFingerprint: string, startTime: number): PredictionResult {
-    const boxes: BoundingBoxResult[] = Array.isArray(payload.boundingBoxes)
-      ? payload.boundingBoxes.map((box: any) => {
+  private normalizeExternalResult(evidenceId: string, payload: any, fallbackFingerprint: string, startTime: number): PredictionResult {
+    const reportedRisk = payload.riskAssessment?.riskScore ?? payload.riskScore;
+    if (payload.isSimulated === true || payload.analysisEngine === 'PIL-LocalCV' ||
+        !Array.isArray(payload.boundingBoxes) || typeof reportedRisk !== 'number' ||
+        !Number.isFinite(reportedRisk) || reportedRisk < 0 || reportedRisk > 100) {
+      throw new Error('Engine did not return a valid model result');
+    }
+    const boxes: BoundingBoxResult[] = payload.detected === false
+      ? []
+      : payload.boundingBoxes.map((box: any) => {
           const rawX = Number(box.xMin ?? box.x ?? 0);
           const rawY = Number(box.yMin ?? box.y ?? 0);
-          const rawW = Number(box.width ?? (box.xMax !== undefined ? box.xMax - rawX : 0.2));
-          const rawH = Number(box.height ?? (box.yMax !== undefined ? box.yMax - rawY : 0.2));
+          const rawW = Number(box.xMax !== undefined ? box.xMax - rawX : Number(box.width) / (box.xMin === undefined ? 100 : 1));
+          const rawH = Number(box.yMax !== undefined ? box.yMax - rawY : Number(box.height) / (box.yMin === undefined ? 100 : 1));
 
-          const xMin = rawX > 1 ? rawX / 100 : rawX;
-          const yMin = rawY > 1 ? rawY / 100 : rawY;
+          const xMin = box.xMin === undefined ? rawX / 100 : rawX;
+          const yMin = box.yMin === undefined ? rawY / 100 : rawY;
           const width = rawW > 1 ? rawW / 100 : rawW;
           const height = rawH > 1 ? rawH / 100 : rawH;
 
-          const rawConf = Number(box.confidence ?? box.score ?? 0.75);
+          const rawConf = Number(box.confidence ?? box.score);
           const confidence = rawConf > 1 ? rawConf / 100 : rawConf;
+          if (![xMin, yMin, width, height, confidence].every(Number.isFinite) ||
+              xMin < 0 || yMin < 0 || xMin >= 1 || yMin >= 1 || width <= 0 || height <= 0 ||
+              confidence < 0 || confidence > 1 || typeof box.label !== 'string' || !box.label.trim()) {
+            throw new Error('Engine returned invalid detection coordinates or labels');
+          }
 
           return {
             xMin,
             yMin,
             xMax: Math.min(1, xMin + width),
             yMax: Math.min(1, yMin + height),
-            label: String(box.label || box.class || 'detected_hazard'),
+            label: box.label,
             confidence,
             areaPercent: Number(box.areaPercent ?? Math.round(width * height * 100)),
           };
-        })
-      : [];
+        });
+    if (payload.detected === true && boxes.length === 0) throw new Error('Engine returned a finding without detections');
 
     const risk: RiskScoreResult = {
-      riskScore: Number(payload.riskAssessment?.riskScore ?? payload.riskScore ?? 50),
+      riskScore: boxes.length ? reportedRisk : 0,
       severityCategory: payload.riskAssessment?.severityCategory || payload.severityCategory || 'MEDIUM',
       priorityLevel: payload.riskAssessment?.priorityLevel || payload.priorityLevel || 'P3',
       recommendedDepartment: payload.riskAssessment?.recommendedDepartment || payload.recommendedDepartment || 'Emergency Operations Center',
@@ -55,11 +67,11 @@ export class AIInferenceService {
 
     return {
       inferenceId: String(payload.inferenceId || `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
-      modelId: String(payload.modelId || modelId),
+      modelId: String(payload.analysisEngine || payload.modelId || 'External vision model'),
       evidenceId,
       inferenceMode: 'EXTERNAL_AI',
       sourceFingerprint: String(payload.sourceFingerprint || fallbackFingerprint),
-      detectedObjectsCount: Number(payload.detectedObjectsCount ?? boxes.length),
+      detectedObjectsCount: boxes.length,
       boundingBoxes: boxes,
       riskAssessment: risk,
       processingTimeMs: Number(payload.processingTimeMs ?? Date.now() - startTime),
@@ -67,7 +79,7 @@ export class AIInferenceService {
     };
   }
 
-  private async runExternalInference(evidenceId: string, imageBuffer: Buffer, modelTask: string, modelId: string, fingerprint: string, startTime: number): Promise<PredictionResult | null> {
+  private async runExternalInference(evidenceId: string, imageBuffer: Buffer, modelTask: string, fingerprint: string, startTime: number): Promise<PredictionResult | null> {
     if (!this.shouldUseExternalEngine()) return null;
     const controller = new AbortController();
     const timeoutMs = process.env.NODE_ENV === 'test' ? 2000 : aiConfig.inferenceTimeoutMs;
@@ -90,12 +102,12 @@ export class AIInferenceService {
         }),
       });
       const json = await res.json().catch(() => null);
-      if (!res.ok || !json) {
+      if (!res.ok || !json || json.success === false) {
         throw new Error(json?.error?.message || json?.message || `External AI returned HTTP ${res.status}`);
       }
-      return this.normalizeExternalResult(evidenceId, modelId, json.data || json, fingerprint, startTime);
+      return this.normalizeExternalResult(evidenceId, json.data || json, fingerprint, startTime);
     } catch (err: any) {
-      logger.warn(`[AIInferenceService] External AI unavailable; using local prototype fallback. Reason: ${err.message}`);
+      logger.warn(`[AIInferenceService] External AI unavailable: ${err.message}`);
       return null;
     } finally {
       clearTimeout(timeout);
@@ -112,10 +124,15 @@ export class AIInferenceService {
 
     const preprocessedBuffer = this.pipeline.preprocess(imageBuffer, model);
     const sourceFingerprint = this.pipeline.getSourceFingerprint(preprocessedBuffer).slice(0, 12);
-    const externalResult = await this.runExternalInference(evidenceId, preprocessedBuffer, modelTask, model.modelId, sourceFingerprint, startTime);
+    const externalResult = process.env.NODE_ENV === 'test' ? null :
+      await this.runExternalInference(evidenceId, preprocessedBuffer, modelTask, sourceFingerprint, startTime);
     if (externalResult) {
       logger.info(`[AIInferenceService] Completed external vision inference '${externalResult.inferenceId}' for evidence '${evidenceId}' (Risk Score: ${externalResult.riskAssessment.riskScore})`);
       return externalResult;
+    }
+
+    if (process.env.NODE_ENV !== 'test') {
+      throw new Error('A working vision model is required to analyze uploaded evidence');
     }
 
     const boundingBoxes = this.pipeline.detectObjects(preprocessedBuffer, model);

@@ -1,0 +1,42 @@
+{
+  "road_damage": {
+    "file": "../public/uploads/evidence/1787216830556-images.jpg",
+    "expectedLabels": ["pothole", "road damage"]
+  },
+  "electric_pole_damage": {
+    "file": "../public/uploads/evidence/1787217113337-electricpole.jpg",
+    "expectedLabels": ["damaged utility pole", "tilted pole", "leaning utility pole", "damaged electric pole"]
+  },
+  "flood": {
+    "wikimediaFile": "Flooded street and vehicles.JPG",
+    "expectedLabels": ["flood", "flooded street", "floodwater", "waterlogging"]
+  },
+  "garbage": {
+    "wikimediaFile": "Wheelie bins overflowing rubbish Dongola Road Tottenham London England 1.jpg",
+    "expectedLabels": ["overflowing bin", "overflowing bins", "garbage", "rubbish", "waste accumulation"]
+  },
+  "illegal_dumping": {
+    "wikimediaFile": "Dump It and They Will Come. (31564144063).jpg",
+    "expectedLabels": ["dumped rubbish", "dumped waste", "dumped garbage", "fly tipping", "illegal dumping"]
+  },
+  "tree_damage": {
+    "wikimediaFile": "Road blocked by fallen tree - geograph.org.uk - 2927837.jpg",
+    "expectedLabels": ["fallen tree", "downed tree", "uprooted tree"]
+  },
+  "crop_disease": {
+    "wikimediaFile": "Late blight on potato leaf 2.jpg",
+    "expectedLabels": ["late blight", "leaf blight", "leaf lesions", "crop disease"]
+  },
+  "water_leakage": {
+    "wikimediaFile": "Burst Water Main in Melbourne July 2019.jpg",
+    "expectedLabels": ["burst water main", "water main break", "water leak", "burst pipe", "gushing water"]
+  },
+  "fire": {
+    "wikimediaFile": "Smoke from wildfire.jpg",
+    "expectedLabels": ["wildfire", "smoke", "fire"]
+  },
+  "building_damage": {
+    "wikimediaFile": "Marcello Property Mid City collapsed house New Orleans 01.jpg",
+    "expectedLabels": ["collapsed house", "building collapse", "collapsed building", "structural damage"]
+  }
+}

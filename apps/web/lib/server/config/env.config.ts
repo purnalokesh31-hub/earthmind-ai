@@ -122,7 +122,7 @@ function parseEnv(): RawEnvironment {
     S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
     S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
     AI_ENGINE_URL: process.env.AI_ENGINE_URL || 'http://localhost:8000',
-    AI_INFERENCE_TIMEOUT_MS: parseInt(process.env.AI_INFERENCE_TIMEOUT_MS || '15000', 10),
+    AI_INFERENCE_TIMEOUT_MS: parseInt(process.env.AI_INFERENCE_TIMEOUT_MS || '100000', 10),
     AI_MIN_CONFIDENCE_THRESHOLD: parseFloat(process.env.AI_MIN_CONFIDENCE_THRESHOLD || '0.45'),
     REPOSITORY_DRIVER: repositoryDriver,
     EMAIL_DRIVER: emailDriver,
